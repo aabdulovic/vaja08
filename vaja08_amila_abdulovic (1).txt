@@ -1,0 +1,2340 @@
+#!/bin/bash
+# Author: Amila Abdulović <amila.abdulovic@student.um.si>
+# Based on the template N02.txt by Aleš Zamuda <ales.zamuda@um.si> [8], on my solutions of N02-N04
+# and on the solutions of the tasks N07-Hadoop-Single and N08-Hadoop-Cluster in the book [2]
+# (chapter 5, pages 45-52 and chapter 6, pages 53-62). The same steps, the same Hadoop version 2.9.2,
+# the same Java 8, the same configuration files and the same MapReduce example (grep) as in the book
+# are used; only VirtualBox is replaced with Docker (allowed by the task).
+# Task 1 (N07-Hadoop-Single): one container with Apache Hadoop on one node (pseudo-distributed),
+#   MapReduce example "hadoop-mapreduce-examples" (grep) and YARN [9].
+# Task 2 (N08-Hadoop-Cluster): Hadoop cluster with more nodes (NameNode, DataNode1, DataNode2) as
+#   3 Docker containers on one computer, MapReduce example (grep) on YARN [10][11].
+# Usage:
+#   bash shell.txt         - one run
+#   bash shell.txt zapis   - one run, the output and run time are appended as comments to the end of this file
+# License: CC BY-NC 4.0, Creative Commons Attribution-NonCommercial 4.0 International
+
+## 0 - Mode "zapis": run this same script, show the output on the screen (tee)
+##     and append the output (as comments) to the end of this file.
+
+if [ "$1" = "zapis" ]; then
+bash "$0" 2>&1 | tee izpis_zagona.txt
+{
+  echo "# \$ bash $0"
+  sed "s/.*/# &/" izpis_zagona.txt
+} >> "$0"
+echo "Output appended to the end of $0"
+exit
+fi
+
+
+sudo -v
+time_start=$(date +%s.%N)
+
+
+## 2 - Generate a new SSH key pair for the user "student" (no passphrase), used from the host
+##     and between the Hadoop nodes (start-dfs.sh and start-yarn.sh log in to the nodes with ssh).
+
+rm -f kljuc kljuc.pub known_hosts_n07
+ssh-keygen -t ed25519 -f kljuc -N "" -C "student@n07"
+chmod 600 kljuc
+ls -l kljuc kljuc.pub
+
+
+## 3 - Unpack the Dockerfile and inner-shell.sh from this file, run inner-shell.sh,
+##     then print the run time in seconds (3 decimals).
+
+cat $0 \
+	| grep -v "sed -n " | sed -n "/#This is BEGIN of my Dockerfile file content:/,/#This is END of my Dockerfile file content./p" \
+	> Dockerfile
+
+cat $0 \
+	| grep -v "sed -n " | sed -n "/#This is BEGIN of my inner-shell file content:/,/#This is END of my inner-shell file content./p" \
+	> inner-shell.sh
+chmod +x inner-shell.sh
+bash inner-shell.sh
+
+time_stop=$(date +%s.%N)
+echo "$time_start $time_stop" | LC_ALL=C awk '{printf "Run time: %.3f s\n", $2-$1}'
+
+exit
+echo "This line never executes."
+
+
+## 4 - Dockerfile content: Ubuntu (as the virtual machines in the book), OpenSSH, wget, Java 8,
+##     the user "student" with the key, the YARN work folders, sshd in the foreground.
+
+#This is BEGIN of my Dockerfile file content:
+FROM ubuntu:20.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y openssh-server openssh-client wget openjdk-8-jre-headless
+RUN useradd -m -s /bin/bash student && echo "student:Student.Geslo.123" | chpasswd
+RUN mkdir -p /home/student/.ssh /run/sshd /usr/local/hadoop_work/yarn/local /usr/local/hadoop_work/yarn/log
+COPY kljuc.pub /home/student/.ssh/authorized_keys
+COPY kljuc /home/student/.ssh/id_ed25519
+RUN chown -R student:student /home/student/.ssh /usr/local/hadoop_work && chmod 700 /home/student/.ssh && chmod 600 /home/student/.ssh/authorized_keys /home/student/.ssh/id_ed25519
+EXPOSE 22 50070 8088
+ENTRYPOINT ["/bin/sh", "-c", "ssh-keygen -A && exec /usr/sbin/sshd -D -o PasswordAuthentication=no"]
+#This is END of my Dockerfile file content.
+
+
+## 5 - inner-shell.sh content: the steps of the book [2], N07 (chapter 5) and N08 (chapter 6)
+
+#This is BEGIN of my inner-shell file content:
+SSHOPT="-i kljuc -o BatchMode=yes -o UserKnownHostsFile=known_hosts_n07"
+S=172.30.0.20     # N07-Hadoop-Single-1
+NN=172.30.0.21    # N08-Hadoop-Cluster-1 = NameNode
+
+# waits until sshd in the container answers, then saves its host key as "name,IP" for the host
+scan_host() {
+  key=""
+  for t in $(seq 1 30); do
+    key=$(ssh-keyscan -t ed25519 $1)
+    if [ -n "$key" ]; then break; fi
+    sleep 1
+  done
+  echo "$key" | sed "s/^$1 /$2,$1 /" >> known_hosts_n07
+}
+
+echo "a) Building the image ubuntu-ssh-hadoop, removing the containers, images and network of a previous run"
+sudo docker build -t ubuntu-ssh-hadoop .
+old=$(sudo docker ps -aq -f label=n07)
+if [ -n "$old" ]; then sudo docker rm -f $old; fi
+for img in n07-hadoop-single n08-hadoop-cluster; do
+  if [ -n "$(sudo docker images -q $img)" ]; then sudo docker rmi $img; fi
+done
+old=$(sudo docker ps -aq -f network=n02net)
+if [ -n "$old" ]; then sudo docker rm -f $old; fi
+if [ -n "$(sudo docker network ls -q -f name=^n02net$)" ]; then sudo docker network rm n02net; fi
+
+echo "b) Creating the network n02net 172.30.0.0/24"
+sudo docker network create --subnet 172.30.0.0/24 n02net
+
+echo "Starting the container N07-Hadoop-Single-1 ($S)"
+sudo docker run -d --name N07-Hadoop-Single-1 --hostname n07-hadoop-single --label n07=1 --network n02net --ip $S ubuntu-ssh-hadoop
+scan_host $S n07-hadoop-single
+cat known_hosts_n07
+ssh $SSHOPT student@$S 'echo "Hello from $(whoami) at $(hostname): $(hostname -i)"; java -version'
+
+echo "Downloading Apache Hadoop 2.9.2 (wget)"
+ssh $SSHOPT student@$S 'wget --progress=dot:giga https://archive.apache.org/dist/hadoop/common/hadoop-2.9.2/hadoop-2.9.2.tar.gz'
+
+echo "Unpacking Apache Hadoop into the home folder (tar)"
+ssh $SSHOPT student@$S tar xf hadoop-2.9.2.tar.gz
+
+echo "JAVA_HOME in ~/.bashrc and in hadoop-env.sh"
+ssh $SSHOPT student@$S "echo -e export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64 >> ~/.bashrc"
+ssh $SSHOPT student@$S "sed -i 's|export JAVA_HOME=\${JAVA_HOME}|export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64|g' hadoop-2.9.2/etc/hadoop/hadoop-env.sh"
+ssh $SSHOPT student@$S "grep 'export JAVA_HOME' ~/.bashrc hadoop-2.9.2/etc/hadoop/hadoop-env.sh"
+
+echo "core-site.xml and hdfs-site.xml (pseudo-distributed, one node)"
+ssh $SSHOPT student@$S 'cat > hadoop-2.9.2/etc/hadoop/core-site.xml <<EOF
+<configuration>
+    <property>
+        <name>fs.defaultFS</name>
+        <value>hdfs://localhost:9000</value>
+    </property>
+</configuration>
+EOF'
+ssh $SSHOPT student@$S 'cat > hadoop-2.9.2/etc/hadoop/hdfs-site.xml <<EOF
+<configuration>
+    <property>
+        <name>dfs.replication</name>
+        <value>1</value>
+    </property>
+</configuration>
+EOF'
+ssh $SSHOPT student@$S 'cat hadoop-2.9.2/etc/hadoop/core-site.xml hadoop-2.9.2/etc/hadoop/hdfs-site.xml'
+
+echo "formatting HDFS (hdfs namenode -format)"
+ssh $SSHOPT student@$S 'bash -ic "hadoop-2.9.2/bin/hdfs namenode -format"'
+
+echo "adding the local OpenSSH host keys to known_hosts (localhost, 0.0.0.0, 127.0.0.1)"
+ssh $SSHOPT student@$S 'ssh-keyscan -H localhost 0.0.0.0 127.0.0.1 >> ~/.ssh/known_hosts; wc -l ~/.ssh/known_hosts'
+
+echo "starting HDFS (NameNode, DataNode, SecondaryNameNode)"
+ssh $SSHOPT student@$S hadoop-2.9.2/sbin/start-dfs.sh
+echo "N07 check: waiting until the NameNode answers and leaves the safe mode (hdfs dfsadmin -safemode wait)"
+if ! ssh $SSHOPT student@$S hadoop-2.9.2/bin/hdfs dfsadmin -safemode wait; then
+  ssh $SSHOPT student@$S 'tail -n 40 hadoop-2.9.2/logs/hadoop-student-namenode-*.log; free -m'
+fi
+
+echo "web page of the NameNode: http://$S:50070/"
+
+echo "directories for MapReduce in HDFS"
+ssh $SSHOPT student@$S hadoop-2.9.2/bin/hdfs dfs -mkdir /user
+ssh $SSHOPT student@$S hadoop-2.9.2/bin/hdfs dfs -mkdir /user/student
+
+echo "copying the input files into HDFS"
+ssh $SSHOPT student@$S hadoop-2.9.2/bin/hdfs dfs -put hadoop-2.9.2/etc/hadoop input
+
+echo "running the MapReduce example (hadoop-mapreduce-examples, grep)"
+ssh $SSHOPT student@$S "hadoop-2.9.2/bin/hadoop jar hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-examples-2.9.2.jar grep input output 'dfs[a-z.]+'"
+
+echo "copying the output from HDFS and printing it"
+ssh $SSHOPT student@$S hadoop-2.9.2/bin/hdfs dfs -get output output
+ssh $SSHOPT student@$S 'cat output/*'
+
+echo "mapred-site.xml and yarn-site.xml for YARN"
+ssh $SSHOPT student@$S 'cat > hadoop-2.9.2/etc/hadoop/mapred-site.xml <<EOF
+<configuration>
+    <property>
+        <name>mapreduce.framework.name</name>
+        <value>yarn</value>
+    </property>
+</configuration>
+EOF'
+ssh $SSHOPT student@$S 'cat > hadoop-2.9.2/etc/hadoop/yarn-site.xml <<EOF
+<configuration>
+    <property>
+        <name>yarn.nodemanager.aux-services</name>
+        <value>mapreduce_shuffle</value>
+    </property>
+</configuration>
+EOF'
+
+echo "starting YARN (ResourceManager, NodeManager)"
+ssh $SSHOPT student@$S hadoop-2.9.2/sbin/start-yarn.sh
+
+echo "web page of YARN: http://$S:8088/"
+echo "N07 check: the same MapReduce example once more, now running on YARN (output2)"
+ssh $SSHOPT student@$S "hadoop-2.9.2/bin/hadoop jar hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-examples-2.9.2.jar grep input output2 'dfs[a-z.]+'"
+ssh $SSHOPT student@$S "hadoop-2.9.2/bin/hdfs dfs -cat 'output2/*'"
+
+
+echo "N08: stopping HDFS and YARN of the single node (before cloning)"
+ssh $SSHOPT student@$S hadoop-2.9.2/sbin/stop-dfs.sh
+ssh $SSHOPT student@$S hadoop-2.9.2/sbin/stop-yarn.sh
+
+echo "cloning N07-Hadoop-Single-1 (docker commit) and starting N08-Hadoop-Cluster-1 = NameNode ($NN)"
+sudo docker commit N07-Hadoop-Single-1 n07-hadoop-single
+sudo docker run -d --name N08-Hadoop-Cluster-1 --hostname NameNode --label n07=1 --network n02net --ip $NN n07-hadoop-single
+scan_host $NN NameNode
+
+echo "N08: core-site.xml and hdfs-site.xml for more nodes, as well as mapred-site.xml and yarn-site.xml"
+ssh $SSHOPT student@$NN 'cat > hadoop-2.9.2/etc/hadoop/core-site.xml <<EOF
+<?xml version="1.0"?>
+<!-- core-site.xml -->
+<configuration>
+<property>
+<name>fs.defaultFS</name>
+<value>hdfs://NameNode:8020/</value>
+</property>
+<property>
+<name>io.file.buffer.size</name>
+<value>131072</value>
+</property>
+</configuration>
+EOF'
+
+ssh $SSHOPT student@$NN 'cat > hadoop-2.9.2/etc/hadoop/hdfs-site.xml <<EOF
+<?xml version="1.0"?>
+<!-- hdfs-site.xml -->
+<configuration>
+<property>
+<name>dfs.namenode.name.dir</name>
+<value>file:/home/student/hdfs/namenode</value>
+</property>
+<property>
+<name>dfs.datanode.data.dir</name>
+<value>file:/home/student/hdfs/datanode</value>
+</property>
+<property>
+<name>dfs.namenode.checkpoint.dir</name>
+<value>file:/home/student/hdfs/namesecondary</value>
+</property>
+<property>
+<name>dfs.replication</name>
+<value>2</value>
+</property>
+<property>
+<name>dfs.block.size</name>
+<value>134217728</value>
+</property>
+</configuration>
+EOF'
+
+ssh $SSHOPT student@$NN 'cat > hadoop-2.9.2/etc/hadoop/mapred-site.xml <<EOF
+<?xml version="1.0"?>
+<!-- mapred-site.xml -->
+<configuration>
+<property>
+<name>mapreduce.framework.name</name>
+<value>yarn</value>
+</property>
+<property>
+<name>mapreduce.jobhistory.address</name>
+<value>NameNode:10020</value>
+</property>
+<property>
+<name>mapreduce.jobhistory.webapp.address</name>
+<value>NameNode:19888</value>
+</property>
+<property>
+<name>yarn.app.mapreduce.am.staging-dir</name>
+<value>/user/app</value>
+</property>
+<property>
+<name>mapred.child.java.opts</name>
+<value>-Djava.security.egd=file:/dev/../dev/urandom</value>
+</property>
+</configuration>
+EOF'
+
+ssh $SSHOPT student@$NN 'cat > hadoop-2.9.2/etc/hadoop/yarn-site.xml <<EOF
+<?xml version="1.0"?>
+<!-- yarn-site.xml -->
+<configuration>
+<property>
+<name>yarn.resourcemanager.hostname</name>
+<value>NameNode</value>
+</property>
+<property>
+<name>yarn.resourcemanager.bind-host</name>
+<value>0.0.0.0</value>
+</property>
+<property>
+<name>yarn.nodemanager.bind-host</name>
+<value>0.0.0.0</value>
+</property>
+<property>
+<name>yarn.nodemanager.aux-services</name>
+<value>mapreduce_shuffle</value>
+</property>
+<property>
+<name>yarn.nodemanager.aux-services.mapreduce_shuffle.class</name>
+<value>org.apache.hadoop.mapred.ShuffleHandler</value>
+</property>
+<property>
+<name>yarn.log-aggregation-enable</name>
+<value>true</value>
+</property>
+<property>
+<name>yarn.nodemanager.local-dirs</name>
+<value>file:/usr/local/hadoop_work/yarn/local</value>
+</property>
+<property>
+<name>yarn.nodemanager.log-dirs</name>
+<value>file:/usr/local/hadoop_work/yarn/log</value>
+</property>
+<property>
+<name>yarn.nodemanager.remote-app-log-dir</name>
+<value>hdfs://NameNode:8020/var/log/hadoop-yarn/apps</value>
+</property>
+<property>
+<name>yarn.nodemanager.vmem-check-enabled</name>
+<value>false</value>
+</property>
+</configuration>
+EOF'
+
+echo "masters (NameNode) and slaves (DataNode1, DataNode2)"
+ssh $SSHOPT student@$NN 'echo NameNode > hadoop-2.9.2/etc/hadoop/masters'
+ssh $SSHOPT student@$NN 'echo -e DataNode1\\nDataNode2 > hadoop-2.9.2/etc/hadoop/slaves'
+ssh $SSHOPT student@$NN 'cat hadoop-2.9.2/etc/hadoop/masters hadoop-2.9.2/etc/hadoop/slaves'
+
+echo "cloning the NameNode twice (docker commit + docker run): DataNode1, DataNode2"
+sudo docker commit N08-Hadoop-Cluster-1 n08-hadoop-cluster
+sudo docker run -d --name N08-Hadoop-Cluster-2 --hostname DataNode1 --label n07=1 --network n02net --ip 172.30.0.22 n08-hadoop-cluster
+sudo docker run -d --name N08-Hadoop-Cluster-3 --hostname DataNode2 --label n07=1 --network n02net --ip 172.30.0.23 n08-hadoop-cluster
+scan_host 172.30.0.22 DataNode1
+scan_host 172.30.0.23 DataNode2
+cat known_hosts_n07
+
+echo "the names of the nodes in /etc/hosts on all nodes"
+for i in 1 2 3; do
+  sudo docker exec N08-Hadoop-Cluster-$i sh -c '(echo 172.30.0.21 NameNode; echo 172.30.0.22 DataNode1; echo 172.30.0.23 DataNode2) >> /etc/hosts; cat /etc/hosts'
+done
+
+echo "host keys of NameNode, DataNode1, DataNode2 into known_hosts on all nodes"
+for H in NameNode DataNode1 DataNode2; do
+  for i in 21 22 23; do
+    ssh $SSHOPT student@172.30.0.$i "ssh-keyscan $H >> ~/.ssh/known_hosts"
+  done
+done
+
+echo "formatting HDFS of the cluster (before the start)"
+ssh $SSHOPT student@$NN 'bash -ic "hadoop-2.9.2/bin/hdfs namenode -format"'
+
+echo "starting HDFS and YARN on more nodes"
+ssh $SSHOPT student@$NN hadoop-2.9.2/sbin/start-dfs.sh
+ssh $SSHOPT student@$NN hadoop-2.9.2/sbin/start-yarn.sh
+echo "N08 check: waiting until the NameNode answers, then the report of the DataNodes (hdfs dfsadmin)"
+if ! ssh $SSHOPT student@$NN hadoop-2.9.2/bin/hdfs dfsadmin -safemode wait; then
+  ssh $SSHOPT student@$NN 'tail -n 40 hadoop-2.9.2/logs/hadoop-student-namenode-*.log; free -m'
+fi
+ssh $SSHOPT student@$NN hadoop-2.9.2/bin/hdfs dfsadmin -report
+
+echo "directories for MapReduce in HDFS"
+ssh $SSHOPT student@$NN hadoop-2.9.2/bin/hdfs dfs -mkdir /user
+ssh $SSHOPT student@$NN hadoop-2.9.2/bin/hdfs dfs -mkdir /user/student
+
+echo "copying the input files into HDFS"
+ssh $SSHOPT student@$NN hadoop-2.9.2/bin/hdfs dfs -put hadoop-2.9.2/etc/hadoop input
+
+echo "running the MapReduce example (grep) on YARN on the cluster"
+ssh $SSHOPT student@$NN "hadoop-2.9.2/bin/hadoop jar hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-examples-2.9.2.jar grep input output 'dfs[a-z.]+'"
+ssh $SSHOPT student@$NN "hadoop-2.9.2/bin/hdfs dfs -cat 'output/*'"
+
+echo "web pages of the cluster: http://$NN:8088/cluster (YARN) and http://$NN:50070 (HDFS)"
+sudo docker ps -f label=n07
+echo "The containers stay running for the web pages and they are removed at the next run of this script."
+echo "Done."
+#This is END of my inner-shell file content.
+
+
+# VIRI
+# [1] A. Zamuda, N07-Hadoop-Single in N08-Hadoop-Cluster. Arnes učilnice: RAČUNANJE V OBLAKU (A. ZAMUDA). https://ucilnice.arnes.si [Dostopano: 6. 12. 2026]
+# [2] A. Zamuda, Postavitev in upravljanje računalniških oblakov : zbirka vaj in nalog z rešitvami. Maribor: Fakulteta za elektrotehniko, računalništvo in informatiko, 2019 [Online]. Dostopno: https://hdl.handle.net/20.500.12556/DKUM-73600? [Dostopano: 6. 12. 2026]
+# [3] A. Zamuda, Cloud Computing Deployment and Management: A Collection of Exercises and Tasks with Solutions. Univerzitetna založba Univerze v Mariboru, 2020. Dostopno na: https://press.um.si/index.php/ump/catalog/book/499 [Dostopano: 6. 12. 2026]
+# [4] A. Zamuda, “Attachments : Computing deployment and management : a collection of exercises and tasks with solutions.” Univezitetna založba Univerze v Mariboru, 2020 [Online]. Dostopno na: https://hdl.handle.net/20.500.12556/DKUM-77676? [Dostopano: 6. 12. 2026]
+# [7] A. Zamuda. N02-Linux-Cluster. Arnes učilnice: RAČUNANJE V OBLAKU (A. ZAMUDA). https://ucilnice.arnes.si/mod/assign/view.php?id=6420599 [Dostopano: 6. 12. 2026]
+# [8] A. Zamuda, N02-Linux-Cluster: N02.txt, parameterizirani program za vzpostavitev povezanih okolij z Docker in OpenSSH. Arnes učilnice: RAČUNANJE V OBLAKU (A. ZAMUDA). https://ucilnice.arnes.si/mod/assign/view.php?id=6420599 [Dostopano: 6. 12. 2026]
+# [9] Apache Hadoop, Setting up a Single Node Cluster. https://hadoop.apache.org/docs/stable/hadoop-project-dist/hadoop-common/SingleCluster.html (PDF: tutorial-Hadoop-single.pdf) [Dostopano: 6. 12. 2026]
+# [10] Apache Hadoop, Hadoop Cluster Setup. https://hadoop.apache.org/docs/stable/hadoop-project-dist/hadoop-common/ClusterSetup.html [Dostopano: 6. 12. 2026]
+# [11] Setup Hadoop Cluster (tutorial.pdf, do razdelka "Configuring the Data Nodes"). https://dwbi.org/etl/bigdata/183-setup-hadoop-cluster [Dostopano: 6. 12. 2026]
+# [13] OpenJDK, JDK-8287073: NPE from CgroupV2Subsystem.getInstance(), backport to jdk8u. https://mail.openjdk.org/pipermail/jdk8u-dev-changes/2023-August/004897.html [Dostopano: 6. 12. 2026]
+# [12] Apache Hadoop 2.9.2, hadoop-2.9.2.tar.gz. https://archive.apache.org/dist/hadoop/common/hadoop-2.9.2/ [Dostopano: 6. 12. 2026]
+
+
+## 6 - Output of running the script and the run time in seconds
+##     (run "bash shell.txt zapis", the output is appended below):
+# $ bash shell.txt
+# Generating public/private ed25519 key pair.
+# Your identification has been saved in kljuc
+# Your public key has been saved in kljuc.pub
+# The key fingerprint is:
+# SHA256:2nNFRuw13N+Dozd+zKftyxTaKPX1BFUh3bjvQH0XvU0 student@n07
+# The key's randomart image is:
+# +--[ED25519 256]--+
+# |           ..o.+B|
+# |           .. *+E|
+# |           .o.o=*|
+# |           o.oo+B|
+# |        S   oo.o*|
+# |       o   o.o*.=|
+# |      . o ..oo+*.|
+# |         o  ..o=o|
+# |              o==|
+# +----[SHA256]-----+
+# -rw------- 1 amilaabdulovic amilaabdulovic 399 Dec  8 12:38 kljuc
+# -rw-r--r-- 1 amilaabdulovic amilaabdulovic  93 Dec  8 12:38 kljuc.pub
+# a) Building the image ubuntu-ssh-hadoop, removing the containers, images and network of a previous run
+# #0 building with "default" instance using docker driver
+# 
+# #1 [internal] load build definition from Dockerfile
+# #1 transferring dockerfile: 866B done
+# #1 DONE 0.0s
+# 
+# #2 [internal] load metadata for docker.io/library/ubuntu:20.04
+# #2 DONE 1.0s
+# 
+# #3 [internal] load .dockerignore
+# #3 transferring context: 2B done
+# #3 DONE 0.0s
+# 
+# #4 [internal] load build context
+# #4 DONE 0.0s
+# 
+# #5 [1/7] FROM docker.io/library/ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+# #5 resolve docker.io/library/ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 0.1s done
+# #5 DONE 0.1s
+# 
+# #4 [internal] load build context
+# #4 transferring context: 564B done
+# #4 DONE 0.0s
+# 
+# #6 [3/7] RUN useradd -m -s /bin/bash student && echo "student:Student.Geslo.123" | chpasswd
+# #6 CACHED
+# 
+# #7 [2/7] RUN apt-get update && apt-get install -y openssh-server openssh-client wget openjdk-8-jre-headless
+# #7 CACHED
+# 
+# #8 [4/7] RUN mkdir -p /home/student/.ssh /run/sshd /usr/local/hadoop_work/yarn/local /usr/local/hadoop_work/yarn/log
+# #8 CACHED
+# 
+# #9 [5/7] COPY kljuc.pub /home/student/.ssh/authorized_keys
+# #9 DONE 0.4s
+# 
+# #10 [6/7] COPY kljuc /home/student/.ssh/id_ed25519
+# #10 DONE 0.1s
+# 
+# #11 [7/7] RUN chown -R student:student /home/student/.ssh /usr/local/hadoop_work && chmod 700 /home/student/.ssh && chmod 600 /home/student/.ssh/authorized_keys /home/student/.ssh/id_ed25519
+# #11 DONE 0.5s
+# 
+# #12 exporting to image
+# #12 exporting layers
+# #12 exporting layers 0.3s done
+# #12 exporting manifest sha256:6d5eab2f5eea0851f8454eaddc6f1e63b5a5044a82d001b777ce945468ba8051 0.0s done
+# #12 exporting config sha256:e652ff24211cf23a322d44602a358252282de1fad73c8a80f80dbec95b91dff2 0.0s done
+# #12 exporting attestation manifest sha256:da4c5baeeb97353396f38ff708d7ba72aa86833dbaec6140b52e4cdcb2b9c278 0.1s done
+# #12 exporting manifest list sha256:a6c47248e3deeeb15b0e8693fbeb68a6f35d438819f036f18f6d1288749c822a
+# #12 exporting manifest list sha256:a6c47248e3deeeb15b0e8693fbeb68a6f35d438819f036f18f6d1288749c822a 0.0s done
+# #12 naming to docker.io/library/ubuntu-ssh-hadoop:latest done
+# #12 unpacking to docker.io/library/ubuntu-ssh-hadoop:latest 0.1s done
+# #12 DONE 0.7s
+# a9a2b215939e
+# 738fc218fb33
+# 4d5408de71ae
+# 6e3ace6c5bd3
+# Untagged: n07-hadoop-single:latest
+# Deleted: sha256:a25a2936e8f586ef9c8e7ed30215a9ff0d56be1de63a6c29b8ad5fadb156b3e9
+# Untagged: n08-hadoop-cluster:latest
+# Deleted: sha256:ad8c7e580851767a70f47978aeeb5441722eb21ca44ba9e511fbd387ce0f729a
+# n02net
+# b) Creating the network n02net 172.30.0.0/24
+# 15c7eaec38d64adca8cb80557d267795e1fa87d9dcbed33f15ee2c8cb5356f15
+# Starting the container N07-Hadoop-Single-1 (172.30.0.20)
+# 45e6ed99261fa2f1dfe58133a1d69a81da5fd1ce115137a16c1834d0b4eaa8cd
+# # 172.30.0.20:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# n07-hadoop-single,172.30.0.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8JeQLyUjNuIwbTLL2LQ8ETNccivYwC4hHHOdK1SNeW
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Hello from student at n07-hadoop-single: 172.30.0.20
+# openjdk version "1.8.0_452"
+# OpenJDK Runtime Environment (build 1.8.0_452-8u452-ga~us1-0ubuntu1~20.04-b09)
+# OpenJDK 64-Bit Server VM (build 25.452-b09, mixed mode)
+# Downloading Apache Hadoop 2.9.2 (wget)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# --2026-12-08 11:38:36--  https://archive.apache.org/dist/hadoop/common/hadoop-2.9.2/hadoop-2.9.2.tar.gz
+# Resolving archive.apache.org (archive.apache.org)... 65.108.204.189, 2a01:4f9:1a:a084::2
+# Connecting to archive.apache.org (archive.apache.org)|65.108.204.189|:443... connected.
+# HTTP request sent, awaiting response... 200 OK
+# Length: 366447449 (349M) [application/x-gzip]
+# Saving to: 'hadoop-2.9.2.tar.gz'
+# 
+#      0K ........ ........ ........ ........  9%  365K 14m50s
+#  32768K ........ ........ ........ ........ 18%  393K 12m52s
+#  65536K ........ ........ ........ ........ 27%  305K 12m20s
+#  98304K ........ ........ ........ ........ 36%  434K 10m16s
+# 131072K ........ ........ ........ ........ 45%  356K 8m50s
+# 163840K ........ ........ ........ ........ 54%  364K 7m21s
+# 196608K ........ ........ ........ ........ 64%  490K 5m39s
+# 229376K ........ ........ ........ ........ 73%  423K 4m9s
+# 262144K ........ ........ ........ ........ 82%  421K 2m42s
+# 294912K ........ ........ ........ ........ 91%  433K 77s
+# 327680K ........ ........ ........ .....   100%  457K=15m2s
+# 
+# 2026-12-08 11:53:38 (397 KB/s) - 'hadoop-2.9.2.tar.gz' saved [366447449/366447449]
+# 
+# Unpacking Apache Hadoop into the home folder (tar)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# JAVA_HOME in ~/.bashrc and in hadoop-env.sh
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# /home/student/.bashrc:export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64
+# hadoop-2.9.2/etc/hadoop/hadoop-env.sh:export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64
+# core-site.xml and hdfs-site.xml (pseudo-distributed, one node)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# <configuration>
+#     <property>
+#         <name>fs.defaultFS</name>
+#         <value>hdfs://localhost:9000</value>
+#     </property>
+# </configuration>
+# <configuration>
+#     <property>
+#         <name>dfs.replication</name>
+#         <value>1</value>
+#     </property>
+# </configuration>
+# formatting HDFS (hdfs namenode -format)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# bash: cannot set terminal process group (-1): Inappropriate ioctl for device
+# bash: no job control in this shell
+# 26/12/08 11:53:47 INFO namenode.NameNode: STARTUP_MSG: 
+# /************************************************************
+# STARTUP_MSG: Starting NameNode
+# STARTUP_MSG:   host = n07-hadoop-single/172.30.0.20
+# STARTUP_MSG:   args = [-format]
+# STARTUP_MSG:   version = 2.9.2
+# STARTUP_MSG:   classpath = /home/student/hadoop-2.9.2/etc/hadoop:/home/student/hadoop-2.9.2/share/hadoop/common/lib/zookeeper-3.4.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-math3-3.1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/slf4j-api-1.7.25.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/nimbus-jose-jwt-4.41.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/apacheds-kerberos-codec-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hadoop-annotations-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/activation-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/httpcore-4.4.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-json-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-recipes-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/junit-4.11.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-digester-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-beanutils-core-1.8.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jets3t-0.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-xc-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/json-smart-1.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsp-api-2.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-jaxrs-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-sslengine-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-configuration-1.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/stax2-api-3.1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/httpclient-4.5.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/java-xmlbuilder-0.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jaxb-api-2.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-framework-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-beanutils-1.7.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-lang3-3.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-collections-3.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-net-3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hadoop-auth-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/api-util-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/gson-2.2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jaxb-impl-2.2.3-1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-client-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/apacheds-i18n-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/stax-api-1.0-2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hamcrest-core-1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/api-asn1-api-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jettison-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jcip-annotations-1.0-1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsch-0.1.54.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/slf4j-log4j12-1.7.25.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/woodstox-core-5.0.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/mockito-all-1.8.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-nfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-common-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xml-apis-1.3.04.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-core-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/netty-all-4.0.23.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xercesImpl-2.9.1.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-databind-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/okio-1.6.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/okhttp-2.7.5.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-annotations-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-daemon-1.0.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/hadoop-hdfs-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-native-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-nfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-rbf-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-client-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-rbf-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-native-client-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/zookeeper-3.4.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-math3-3.1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/nimbus-jose-jwt-4.41.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/apacheds-kerberos-codec-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/activation-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/HikariCP-java7-2.4.12.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/httpcore-4.4.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-json-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-recipes-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-digester-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-beanutils-core-1.8.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-client-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jets3t-0.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/javax.inject-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-xc-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/geronimo-jcache_1.0_spec-1.0-alpha-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/json-smart-1.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsp-api-2.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-jaxrs-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/aopalliance-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-sslengine-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-configuration-1.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/stax2-api-3.1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/metrics-core-3.0.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/mssql-jdbc-6.2.1.jre7.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/httpclient-4.5.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/java-xmlbuilder-0.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jaxb-api-2.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-framework-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-beanutils-1.7.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-lang3-3.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-collections-3.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guice-servlet-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-net-3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/api-util-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/gson-2.2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jaxb-impl-2.2.3-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-client-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/apacheds-i18n-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/stax-api-1.0-2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/ehcache-3.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/json-io-2.5.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/api-asn1-api-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jettison-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jcip-annotations-1.0-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsch-0.1.54.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guice-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/fst-2.50.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/woodstox-core-5.0.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-guice-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/java-util-1.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-applicationhistoryservice-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-resourcemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-router-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-applications-unmanaged-am-launcher-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-registry-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-applications-distributedshell-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-timeline-pluginstorage-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-web-proxy-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-api-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-nodemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-tests-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-sharedcachemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/hadoop-annotations-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/junit-4.11.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/javax.inject-1.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/aopalliance-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/guice-servlet-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/hamcrest-core-1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/guice-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-guice-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-jobclient-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-app-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-hs-plugins-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-shuffle-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-core-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-hs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-examples-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-jobclient-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-common-2.9.2.jar:/contrib/capacity-scheduler/*.jar
+# STARTUP_MSG:   build = https://git-wip-us.apache.org/repos/asf/hadoop.git -r 826afbeae31ca687bc2f8471dc841b66ed2c6704; compiled by 'ajisaka' on 2018-11-13T12:42Z
+# STARTUP_MSG:   java = 1.8.0_452
+# ************************************************************/
+# 26/12/08 11:53:47 INFO namenode.NameNode: registered UNIX signal handlers for [TERM, HUP, INT]
+# 26/12/08 11:53:47 INFO namenode.NameNode: createNameNode [-format]
+# Formatting using clusterid: CID-d48c8a17-e5fd-4fc8-976b-4f5afd00630d
+# 26/12/08 11:53:47 INFO namenode.FSEditLog: Edit logging is async:true
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: KeyProvider: null
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: fsLock is fair: true
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: Detailed lock hold time metrics enabled: false
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: fsOwner             = student (auth:SIMPLE)
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: supergroup          = supergroup
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: isPermissionEnabled = true
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: HA Enabled: false
+# 26/12/08 11:53:47 INFO common.Util: dfs.datanode.fileio.profiling.sampling.percentage set to 0. Disabling file IO profiling
+# 26/12/08 11:53:47 INFO blockmanagement.DatanodeManager: dfs.block.invalidate.limit: configured=1000, counted=60, effected=1000
+# 26/12/08 11:53:47 INFO blockmanagement.DatanodeManager: dfs.namenode.datanode.registration.ip-hostname-check=true
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: dfs.namenode.startup.delay.block.deletion.sec is set to 000:00:00:00.000
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: The block deletion will start around 2026 Dec 08 11:53:47
+# 26/12/08 11:53:47 INFO util.GSet: Computing capacity for map BlocksMap
+# 26/12/08 11:53:47 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:53:47 INFO util.GSet: 2.0% max memory 889 MB = 17.8 MB
+# 26/12/08 11:53:47 INFO util.GSet: capacity      = 2^21 = 2097152 entries
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: dfs.block.access.token.enable=false
+# 26/12/08 11:53:47 WARN conf.Configuration: No unit for dfs.heartbeat.interval(3) assuming SECONDS
+# 26/12/08 11:53:47 WARN conf.Configuration: No unit for dfs.namenode.safemode.extension(30000) assuming MILLISECONDS
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.threshold-pct = 0.9990000128746033
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.min.datanodes = 0
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.extension = 30000
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: defaultReplication         = 1
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: maxReplication             = 512
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: minReplication             = 1
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: maxReplicationStreams      = 2
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: replicationRecheckInterval = 3000
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: encryptDataTransfer        = false
+# 26/12/08 11:53:47 INFO blockmanagement.BlockManager: maxNumBlocksToLog          = 1000
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: Append Enabled: true
+# 26/12/08 11:53:47 INFO namenode.FSDirectory: GLOBAL serial map: bits=24 maxEntries=16777215
+# 26/12/08 11:53:47 INFO util.GSet: Computing capacity for map INodeMap
+# 26/12/08 11:53:47 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:53:47 INFO util.GSet: 1.0% max memory 889 MB = 8.9 MB
+# 26/12/08 11:53:47 INFO util.GSet: capacity      = 2^20 = 1048576 entries
+# 26/12/08 11:53:47 INFO namenode.FSDirectory: ACLs enabled? false
+# 26/12/08 11:53:47 INFO namenode.FSDirectory: XAttrs enabled? true
+# 26/12/08 11:53:47 INFO namenode.NameNode: Caching file names occurring more than 10 times
+# 26/12/08 11:53:47 INFO snapshot.SnapshotManager: Loaded config captureOpenFiles: falseskipCaptureAccessTimeOnlyChange: false
+# 26/12/08 11:53:47 INFO util.GSet: Computing capacity for map cachedBlocks
+# 26/12/08 11:53:47 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:53:47 INFO util.GSet: 0.25% max memory 889 MB = 2.2 MB
+# 26/12/08 11:53:47 INFO util.GSet: capacity      = 2^18 = 262144 entries
+# 26/12/08 11:53:47 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.window.num.buckets = 10
+# 26/12/08 11:53:47 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.num.users = 10
+# 26/12/08 11:53:47 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.windows.minutes = 1,5,25
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: Retry cache on namenode is enabled
+# 26/12/08 11:53:47 INFO namenode.FSNamesystem: Retry cache will use 0.03 of total heap and retry cache entry expiry time is 600000 millis
+# 26/12/08 11:53:47 INFO util.GSet: Computing capacity for map NameNodeRetryCache
+# 26/12/08 11:53:47 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:53:47 INFO util.GSet: 0.029999999329447746% max memory 889 MB = 273.1 KB
+# 26/12/08 11:53:47 INFO util.GSet: capacity      = 2^15 = 32768 entries
+# 26/12/08 11:53:47 INFO namenode.FSImage: Allocated new BlockPoolId: BP-33182413-172.30.0.20-1796730827498
+# 26/12/08 11:53:47 INFO common.Storage: Storage directory /tmp/hadoop-student/dfs/name has been successfully formatted.
+# 26/12/08 11:53:47 INFO namenode.FSImageFormatProtobuf: Saving image file /tmp/hadoop-student/dfs/name/current/fsimage.ckpt_0000000000000000000 using no compression
+# 26/12/08 11:53:47 INFO namenode.FSImageFormatProtobuf: Image file /tmp/hadoop-student/dfs/name/current/fsimage.ckpt_0000000000000000000 of size 326 bytes saved in 0 seconds .
+# 26/12/08 11:53:47 INFO namenode.NNStorageRetentionManager: Going to retain 1 images with txid >= 0
+# 26/12/08 11:53:47 INFO namenode.NameNode: SHUTDOWN_MSG: 
+# /************************************************************
+# SHUTDOWN_MSG: Shutting down NameNode at n07-hadoop-single/172.30.0.20
+# ************************************************************/
+# adding the local OpenSSH host keys to known_hosts (localhost, 0.0.0.0, 127.0.0.1)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # localhost:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # localhost:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # localhost:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # localhost:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # localhost:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 0.0.0.0:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 0.0.0.0:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 0.0.0.0:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 0.0.0.0:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# 127.0.0.1: Connection closed by remote host
+# # 0.0.0.0:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 127.0.0.1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 127.0.0.1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 127.0.0.1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # 127.0.0.1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# 9 /home/student/.ssh/known_hosts
+# starting HDFS (NameNode, DataNode, SecondaryNameNode)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Starting namenodes on [localhost]
+# localhost: starting namenode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-namenode-n07-hadoop-single.out
+# localhost: starting datanode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-datanode-n07-hadoop-single.out
+# Starting secondary namenodes [0.0.0.0]
+# 0.0.0.0: starting secondarynamenode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-secondarynamenode-n07-hadoop-single.out
+# N07 check: waiting until the NameNode answers and leaves the safe mode (hdfs dfsadmin -safemode wait)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Safe mode is OFF
+# web page of the NameNode: http://172.30.0.20:50070/
+# directories for MapReduce in HDFS
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# copying the input files into HDFS
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# running the MapReduce example (hadoop-mapreduce-examples, grep)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 26/12/08 11:54:45 INFO Configuration.deprecation: session.id is deprecated. Instead, use dfs.metrics.session-id
+# 26/12/08 11:54:45 INFO jvm.JvmMetrics: Initializing JVM Metrics with processName=JobTracker, sessionId=
+# 26/12/08 11:54:45 INFO input.FileInputFormat: Total input files to process : 29
+# 26/12/08 11:54:45 INFO mapreduce.JobSubmitter: number of splits:29
+# 26/12/08 11:54:46 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_local1790148699_0001
+# 26/12/08 11:54:46 INFO mapreduce.Job: The url to track the job: http://localhost:8080/
+# 26/12/08 11:54:46 INFO mapreduce.Job: Running job: job_local1790148699_0001
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: OutputCommitter set in config null
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: OutputCommitter is org.apache.hadoop.mapreduce.lib.output.FileOutputCommitter
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000000_0
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Waiting for map tasks
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:46 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:46 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/log4j.properties:0+14016
+# 26/12/08 11:54:46 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:46 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:46 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:46 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:46 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:46 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:46 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:46 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:46 INFO mapred.MapTask: bufstart = 0; bufend = 352; bufvoid = 104857600
+# 26/12/08 11:54:46 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214348(104857392); length = 49/6553600
+# 26/12/08 11:54:46 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:46 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000000_0 is done. And is in the process of committing
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:46 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000000_0' done.
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000000_0
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000001_0
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:46 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:46 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hadoop-policy.xml:0+10206
+# 26/12/08 11:54:46 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:46 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:46 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:46 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:46 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:46 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:46 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:46 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:46 INFO mapred.MapTask: bufstart = 0; bufend = 17; bufvoid = 104857600
+# 26/12/08 11:54:46 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214396(104857584); length = 1/6553600
+# 26/12/08 11:54:46 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:46 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000001_0 is done. And is in the process of committing
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:46 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000001_0' done.
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000001_0
+# 26/12/08 11:54:46 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000002_0
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:46 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:46 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:46 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/capacity-scheduler.xml:0+7861
+# 26/12/08 11:54:47 INFO mapreduce.Job: Job job_local1790148699_0001 running in uber mode : false
+# 26/12/08 11:54:47 INFO mapreduce.Job:  map 100% reduce 0%
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000002_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000002_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000002_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000003_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/kms-site.xml:0+5939
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000003_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000003_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000003_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000004_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hadoop-env.sh:0+4990
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufend = 50; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214392(104857568); length = 5/6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000004_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000004_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000004_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000005_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/yarn-env.sh:0+4876
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000005_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000005_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000005_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000006_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hadoop-env.cmd:0+4133
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufend = 50; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214392(104857568); length = 5/6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000006_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000006_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000006_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000007_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/mapred-queues.xml.template:0+4113
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000007_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000007_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000007_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000008_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/kms-acls.xml:0+3518
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000008_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000008_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000008_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000009_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/kms-env.sh:0+3139
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000009_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000009_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000009_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000010_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/ssl-server.xml.example:0+2697
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000010_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000010_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000010_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000011_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hadoop-metrics2.properties:0+2598
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000011_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000011_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000011_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000012_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hadoop-metrics.properties:0+2490
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufend = 170; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214364(104857456); length = 33/6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000012_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000012_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000012_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000013_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/ssl-client.xml.example:0+2316
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000013_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000013_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000013_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000014_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/yarn-env.cmd:0+2250
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000014_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000014_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000014_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000015_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/httpfs-env.sh:0+2230
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000015_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000015_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000015_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000016_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/kms-log4j.properties:0+1788
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000016_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000016_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000016_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000017_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/httpfs-log4j.properties:0+1657
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000017_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000017_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000017_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000018_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/mapred-env.sh:0+1507
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:47 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:47 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:47 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:47 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:47 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:47 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:47 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000018_0 is done. And is in the process of committing
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:47 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000018_0' done.
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000018_0
+# 26/12/08 11:54:47 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000019_0
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:47 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:47 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:47 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/configuration.xsl:0+1335
+# 26/12/08 11:54:47 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000019_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000019_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000019_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000020_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/container-executor.cfg:0+1211
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000020_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000020_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000020_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000021_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/mapred-env.cmd:0+1076
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000021_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000021_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000021_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000022_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/mapred-site.xml.template:0+758
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000022_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000022_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000022_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000023_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/yarn-site.xml:0+690
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000023_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000023_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000023_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000024_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/httpfs-site.xml:0+620
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000024_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000024_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000024_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000025_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/core-site.xml:0+143
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000025_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000025_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000025_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000026_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/hdfs-site.xml:0+126
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufend = 24; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214396(104857584); length = 1/6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000026_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000026_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000026_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000027_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/httpfs-signature.secret:0+21
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000027_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000027_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000027_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_m_000028_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/input/slaves:0+10
+# 26/12/08 11:54:48 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:48 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:48 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:48 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:48 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:48 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:48 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_m_000028_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_m_000028_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_m_000028_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: map task executor complete.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Waiting for reduce tasks
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Starting task: attempt_local1790148699_0001_r_000000_0
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:48 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:48 INFO mapred.ReduceTask: Using ShuffleConsumerPlugin: org.apache.hadoop.mapreduce.task.reduce.Shuffle@49c4c334
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: MergerManager: memoryLimit=371772608, maxSingleShuffleLimit=92943152, mergeThreshold=245369936, ioSortFactor=10, memToMemMergeOutputsThreshold=10
+# 26/12/08 11:54:48 INFO reduce.EventFetcher: attempt_local1790148699_0001_r_000000_0 Thread started: EventFetcher for fetching Map Completion Events
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000027_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000027_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 1, commitMemory -> 0, usedMemory ->2
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000014_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000014_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 2, commitMemory -> 2, usedMemory ->4
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000001_0 decomp: 21 len: 25 to MEMORY
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 21 bytes from map-output for attempt_local1790148699_0001_m_000001_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 21, inMemoryMapOutputs.size() -> 3, commitMemory -> 4, usedMemory ->25
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000028_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000028_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 4, commitMemory -> 25, usedMemory ->27
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000015_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000015_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 5, commitMemory -> 27, usedMemory ->29
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000002_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000002_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 6, commitMemory -> 29, usedMemory ->31
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000000_0 decomp: 174 len: 178 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 174 bytes from map-output for attempt_local1790148699_0001_m_000000_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 174, inMemoryMapOutputs.size() -> 7, commitMemory -> 31, usedMemory ->205
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000025_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000025_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 8, commitMemory -> 205, usedMemory ->207
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000026_0 decomp: 28 len: 32 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 28 bytes from map-output for attempt_local1790148699_0001_m_000026_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 28, inMemoryMapOutputs.size() -> 9, commitMemory -> 207, usedMemory ->235
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000013_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000013_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 10, commitMemory -> 235, usedMemory ->237
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000024_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000024_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 11, commitMemory -> 237, usedMemory ->239
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000011_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000011_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 12, commitMemory -> 239, usedMemory ->241
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000012_0 decomp: 109 len: 113 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 109 bytes from map-output for attempt_local1790148699_0001_m_000012_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 109, inMemoryMapOutputs.size() -> 13, commitMemory -> 241, usedMemory ->350
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000022_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000022_0
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 14, commitMemory -> 350, usedMemory ->352
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000009_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000009_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 15, commitMemory -> 352, usedMemory ->354
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000023_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000023_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 16, commitMemory -> 354, usedMemory ->356
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000010_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000010_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 17, commitMemory -> 356, usedMemory ->358
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000008_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000008_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 18, commitMemory -> 358, usedMemory ->360
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000021_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000021_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 19, commitMemory -> 360, usedMemory ->362
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000019_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000019_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 20, commitMemory -> 362, usedMemory ->364
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000006_0 decomp: 29 len: 33 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 29 bytes from map-output for attempt_local1790148699_0001_m_000006_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 29, inMemoryMapOutputs.size() -> 21, commitMemory -> 364, usedMemory ->393
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000020_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000020_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 22, commitMemory -> 393, usedMemory ->395
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000007_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000007_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 23, commitMemory -> 395, usedMemory ->397
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000017_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000017_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 24, commitMemory -> 397, usedMemory ->399
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000018_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000018_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 25, commitMemory -> 399, usedMemory ->401
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000005_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000005_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 26, commitMemory -> 401, usedMemory ->403
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000016_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000016_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 27, commitMemory -> 403, usedMemory ->405
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000003_0 decomp: 2 len: 6 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 2 bytes from map-output for attempt_local1790148699_0001_m_000003_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 2, inMemoryMapOutputs.size() -> 28, commitMemory -> 405, usedMemory ->407
+# 26/12/08 11:54:48 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:48 INFO reduce.LocalFetcher: localfetcher#1 about to shuffle output of map attempt_local1790148699_0001_m_000004_0 decomp: 29 len: 33 to MEMORY
+# 26/12/08 11:54:48 INFO reduce.InMemoryMapOutput: Read 29 bytes from map-output for attempt_local1790148699_0001_m_000004_0
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 29, inMemoryMapOutputs.size() -> 29, commitMemory -> 407, usedMemory ->436
+# 26/12/08 11:54:48 INFO reduce.EventFetcher: EventFetcher is interrupted.. Returning
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 29 / 29 copied.
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: finalMerge called with 29 in-memory map-outputs and 0 on-disk map-outputs
+# 26/12/08 11:54:48 INFO mapred.Merger: Merging 29 sorted segments
+# 26/12/08 11:54:48 INFO mapred.Merger: Down to the last merge-pass, with 6 segments left of total size: 280 bytes
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: Merged 29 segments, 436 bytes to disk to satisfy reduce memory limit
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: Merging 1 files, 384 bytes from disk
+# 26/12/08 11:54:48 INFO reduce.MergeManagerImpl: Merging 0 segments, 0 bytes from memory into reduce
+# 26/12/08 11:54:48 INFO mapred.Merger: Merging 1 sorted segments
+# 26/12/08 11:54:48 INFO mapred.Merger: Down to the last merge-pass, with 1 segments left of total size: 349 bytes
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 29 / 29 copied.
+# 26/12/08 11:54:48 INFO Configuration.deprecation: mapred.skip.on is deprecated. Instead, use mapreduce.job.skiprecords
+# 26/12/08 11:54:48 INFO mapred.Task: Task:attempt_local1790148699_0001_r_000000_0 is done. And is in the process of committing
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: 29 / 29 copied.
+# 26/12/08 11:54:48 INFO mapred.Task: Task attempt_local1790148699_0001_r_000000_0 is allowed to commit now
+# 26/12/08 11:54:48 INFO output.FileOutputCommitter: Saved output of task 'attempt_local1790148699_0001_r_000000_0' to hdfs://localhost:9000/user/student/grep-temp-388190493/_temporary/0/task_local1790148699_0001_r_000000
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: reduce > reduce
+# 26/12/08 11:54:48 INFO mapred.Task: Task 'attempt_local1790148699_0001_r_000000_0' done.
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: Finishing task: attempt_local1790148699_0001_r_000000_0
+# 26/12/08 11:54:48 INFO mapred.LocalJobRunner: reduce task executor complete.
+# 26/12/08 11:54:49 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:54:49 INFO mapreduce.Job: Job job_local1790148699_0001 completed successfully
+# 26/12/08 11:54:49 INFO mapreduce.Job: Counters: 35
+# 	File System Counters
+# 		FILE: Number of bytes read=10359690
+# 		FILE: Number of bytes written=23459417
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=2059657
+# 		HDFS: Number of bytes written=488
+# 		HDFS: Number of read operations=1021
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=32
+# 	Map-Reduce Framework
+# 		Map input records=2321
+# 		Map output records=28
+# 		Map output bytes=663
+# 		Map output materialized bytes=552
+# 		Input split bytes=3563
+# 		Combine input records=28
+# 		Combine output records=15
+# 		Reduce input groups=13
+# 		Reduce shuffle bytes=552
+# 		Reduce input records=15
+# 		Reduce output records=13
+# 		Spilled Records=30
+# 		Shuffled Maps =29
+# 		Failed Shuffles=0
+# 		Merged Map outputs=29
+# 		GC time elapsed (ms)=127
+# 		Total committed heap usage (bytes)=15354822656
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=88314
+# 	File Output Format Counters 
+# 		Bytes Written=488
+# 26/12/08 11:54:49 INFO jvm.JvmMetrics: Cannot initialize JVM Metrics with processName=JobTracker, sessionId= - already initialized
+# 26/12/08 11:54:49 INFO input.FileInputFormat: Total input files to process : 1
+# 26/12/08 11:54:49 INFO mapreduce.JobSubmitter: number of splits:1
+# 26/12/08 11:54:49 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_local1637294289_0002
+# 26/12/08 11:54:49 INFO mapreduce.Job: The url to track the job: http://localhost:8080/
+# 26/12/08 11:54:49 INFO mapreduce.Job: Running job: job_local1637294289_0002
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: OutputCommitter set in config null
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: OutputCommitter is org.apache.hadoop.mapreduce.lib.output.FileOutputCommitter
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Waiting for map tasks
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Starting task: attempt_local1637294289_0002_m_000000_0
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:49 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:49 INFO mapred.MapTask: Processing split: hdfs://localhost:9000/user/student/grep-temp-388190493/part-r-00000:0+488
+# 26/12/08 11:54:49 INFO mapred.MapTask: (EQUATOR) 0 kvi 26214396(104857584)
+# 26/12/08 11:54:49 INFO mapred.MapTask: mapreduce.task.io.sort.mb: 100
+# 26/12/08 11:54:49 INFO mapred.MapTask: soft limit at 83886080
+# 26/12/08 11:54:49 INFO mapred.MapTask: bufstart = 0; bufvoid = 104857600
+# 26/12/08 11:54:49 INFO mapred.MapTask: kvstart = 26214396; length = 6553600
+# 26/12/08 11:54:49 INFO mapred.MapTask: Map output collector class = org.apache.hadoop.mapred.MapTask$MapOutputBuffer
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: 
+# 26/12/08 11:54:49 INFO mapred.MapTask: Starting flush of map output
+# 26/12/08 11:54:49 INFO mapred.MapTask: Spilling map output
+# 26/12/08 11:54:49 INFO mapred.MapTask: bufstart = 0; bufend = 298; bufvoid = 104857600
+# 26/12/08 11:54:49 INFO mapred.MapTask: kvstart = 26214396(104857584); kvend = 26214348(104857392); length = 49/6553600
+# 26/12/08 11:54:49 INFO mapred.MapTask: Finished spill 0
+# 26/12/08 11:54:49 INFO mapred.Task: Task:attempt_local1637294289_0002_m_000000_0 is done. And is in the process of committing
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: map
+# 26/12/08 11:54:49 INFO mapred.Task: Task 'attempt_local1637294289_0002_m_000000_0' done.
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Finishing task: attempt_local1637294289_0002_m_000000_0
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: map task executor complete.
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Starting task: attempt_local1637294289_0002_r_000000_0
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Waiting for reduce tasks
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: File Output Committer Algorithm version is 1
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: FileOutputCommitter skip cleanup _temporary folders under output directory:false, ignore cleanup failures: false
+# 26/12/08 11:54:49 INFO mapred.Task:  Using ResourceCalculatorProcessTree : [ ]
+# 26/12/08 11:54:49 INFO mapred.ReduceTask: Using ShuffleConsumerPlugin: org.apache.hadoop.mapreduce.task.reduce.Shuffle@3f42e338
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: MergerManager: memoryLimit=371772608, maxSingleShuffleLimit=92943152, mergeThreshold=245369936, ioSortFactor=10, memToMemMergeOutputsThreshold=10
+# 26/12/08 11:54:49 INFO reduce.EventFetcher: attempt_local1637294289_0002_r_000000_0 Thread started: EventFetcher for fetching Map Completion Events
+# 26/12/08 11:54:49 INFO reduce.LocalFetcher: localfetcher#2 about to shuffle output of map attempt_local1637294289_0002_m_000000_0 decomp: 326 len: 330 to MEMORY
+# 26/12/08 11:54:49 INFO reduce.InMemoryMapOutput: Read 326 bytes from map-output for attempt_local1637294289_0002_m_000000_0
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: closeInMemoryFile -> map-output of size: 326, inMemoryMapOutputs.size() -> 1, commitMemory -> 0, usedMemory ->326
+# 26/12/08 11:54:49 WARN io.ReadaheadPool: Failed readahead on ifile
+# EBADF: Bad file descriptor
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posix_fadvise(Native Method)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX.posixFadviseIfPossible(NativeIO.java:267)
+# 	at org.apache.hadoop.io.nativeio.NativeIO$POSIX$CacheManipulator.posixFadviseIfPossible(NativeIO.java:146)
+# 	at org.apache.hadoop.io.ReadaheadPool$ReadaheadRequestImpl.run(ReadaheadPool.java:208)
+# 	at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+# 	at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+# 	at java.lang.Thread.run(Thread.java:750)
+# 26/12/08 11:54:49 INFO reduce.EventFetcher: EventFetcher is interrupted.. Returning
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: 1 / 1 copied.
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: finalMerge called with 1 in-memory map-outputs and 0 on-disk map-outputs
+# 26/12/08 11:54:49 INFO mapred.Merger: Merging 1 sorted segments
+# 26/12/08 11:54:49 INFO mapred.Merger: Down to the last merge-pass, with 1 segments left of total size: 316 bytes
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: Merged 1 segments, 326 bytes to disk to satisfy reduce memory limit
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: Merging 1 files, 330 bytes from disk
+# 26/12/08 11:54:49 INFO reduce.MergeManagerImpl: Merging 0 segments, 0 bytes from memory into reduce
+# 26/12/08 11:54:49 INFO mapred.Merger: Merging 1 sorted segments
+# 26/12/08 11:54:49 INFO mapred.Merger: Down to the last merge-pass, with 1 segments left of total size: 316 bytes
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: 1 / 1 copied.
+# 26/12/08 11:54:49 INFO mapred.Task: Task:attempt_local1637294289_0002_r_000000_0 is done. And is in the process of committing
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: 1 / 1 copied.
+# 26/12/08 11:54:49 INFO mapred.Task: Task attempt_local1637294289_0002_r_000000_0 is allowed to commit now
+# 26/12/08 11:54:49 INFO output.FileOutputCommitter: Saved output of task 'attempt_local1637294289_0002_r_000000_0' to hdfs://localhost:9000/user/student/output/_temporary/0/task_local1637294289_0002_r_000000
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: reduce > reduce
+# 26/12/08 11:54:49 INFO mapred.Task: Task 'attempt_local1637294289_0002_r_000000_0' done.
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: Finishing task: attempt_local1637294289_0002_r_000000_0
+# 26/12/08 11:54:49 INFO mapred.LocalJobRunner: reduce task executor complete.
+# 26/12/08 11:54:50 INFO mapreduce.Job: Job job_local1637294289_0002 running in uber mode : false
+# 26/12/08 11:54:50 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:54:50 INFO mapreduce.Job: Job job_local1637294289_0002 completed successfully
+# 26/12/08 11:54:50 INFO mapreduce.Job: Counters: 35
+# 	File System Counters
+# 		FILE: Number of bytes read=1342716
+# 		FILE: Number of bytes written=3117002
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=177604
+# 		HDFS: Number of bytes written=1196
+# 		HDFS: Number of read operations=151
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=16
+# 	Map-Reduce Framework
+# 		Map input records=13
+# 		Map output records=13
+# 		Map output bytes=298
+# 		Map output materialized bytes=330
+# 		Input split bytes=132
+# 		Combine input records=0
+# 		Combine output records=0
+# 		Reduce input groups=5
+# 		Reduce shuffle bytes=330
+# 		Reduce input records=13
+# 		Reduce output records=13
+# 		Spilled Records=26
+# 		Shuffled Maps =1
+# 		Failed Shuffles=0
+# 		Merged Map outputs=1
+# 		GC time elapsed (ms)=7
+# 		Total committed heap usage (bytes)=1062207488
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=488
+# 	File Output Format Counters 
+# 		Bytes Written=220
+# copying the output from HDFS and printing it
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 6	dfs.audit.logger
+# 4	dfs.class
+# 3	dfs.logger
+# 3	dfs.server.namenode.
+# 2	dfs.audit.log.maxbackupindex
+# 2	dfs.period
+# 2	dfs.audit.log.maxfilesize
+# 1	dfs.log
+# 1	dfs.file
+# 1	dfs.servers
+# 1	dfsadmin
+# 1	dfsmetrics.log
+# 1	dfs.replication
+# mapred-site.xml and yarn-site.xml for YARN
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# starting YARN (ResourceManager, NodeManager)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# starting yarn daemons
+# starting resourcemanager, logging to /home/student/hadoop-2.9.2/logs/yarn-student-resourcemanager-n07-hadoop-single.out
+# localhost: starting nodemanager, logging to /home/student/hadoop-2.9.2/logs/yarn-student-nodemanager-n07-hadoop-single.out
+# web page of YARN: http://172.30.0.20:8088/
+# N07 check: the same MapReduce example once more, now running on YARN (output2)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 26/12/08 11:54:57 INFO client.RMProxy: Connecting to ResourceManager at /0.0.0.0:8032
+# 26/12/08 11:54:57 INFO input.FileInputFormat: Total input files to process : 29
+# 26/12/08 11:54:58 INFO mapreduce.JobSubmitter: number of splits:29
+# 26/12/08 11:54:58 INFO Configuration.deprecation: yarn.resourcemanager.system-metrics-publisher.enabled is deprecated. Instead, use yarn.system-metrics-publisher.enabled
+# 26/12/08 11:54:58 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_1796730893983_0001
+# 26/12/08 11:54:58 INFO impl.YarnClientImpl: Submitted application application_1796730893983_0001
+# 26/12/08 11:54:58 INFO mapreduce.Job: The url to track the job: http://n07-hadoop-single:8088/proxy/application_1796730893983_0001/
+# 26/12/08 11:54:58 INFO mapreduce.Job: Running job: job_1796730893983_0001
+# 26/12/08 11:55:06 INFO mapreduce.Job: Job job_1796730893983_0001 running in uber mode : false
+# 26/12/08 11:55:06 INFO mapreduce.Job:  map 0% reduce 0%
+# 26/12/08 11:55:13 INFO mapreduce.Job:  map 10% reduce 0%
+# 26/12/08 11:55:14 INFO mapreduce.Job:  map 21% reduce 0%
+# 26/12/08 11:55:17 INFO mapreduce.Job:  map 31% reduce 0%
+# 26/12/08 11:55:18 INFO mapreduce.Job:  map 41% reduce 0%
+# 26/12/08 11:55:21 INFO mapreduce.Job:  map 45% reduce 0%
+# 26/12/08 11:55:22 INFO mapreduce.Job:  map 59% reduce 0%
+# 26/12/08 11:55:25 INFO mapreduce.Job:  map 62% reduce 0%
+# 26/12/08 11:55:27 INFO mapreduce.Job:  map 76% reduce 0%
+# 26/12/08 11:55:29 INFO mapreduce.Job:  map 79% reduce 0%
+# 26/12/08 11:55:31 INFO mapreduce.Job:  map 93% reduce 0%
+# 26/12/08 11:55:33 INFO mapreduce.Job:  map 93% reduce 31%
+# 26/12/08 11:55:34 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:55:35 INFO mapreduce.Job: Job job_1796730893983_0001 completed successfully
+# 26/12/08 11:55:35 INFO mapreduce.Job: Counters: 49
+# 	File System Counters
+# 		FILE: Number of bytes read=384
+# 		FILE: Number of bytes written=5966580
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=91877
+# 		HDFS: Number of bytes written=488
+# 		HDFS: Number of read operations=90
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=2
+# 	Job Counters 
+# 		Launched map tasks=29
+# 		Launched reduce tasks=1
+# 		Data-local map tasks=29
+# 		Total time spent by all maps in occupied slots (ms)=98745
+# 		Total time spent by all reduces in occupied slots (ms)=15630
+# 		Total time spent by all map tasks (ms)=98745
+# 		Total time spent by all reduce tasks (ms)=15630
+# 		Total vcore-milliseconds taken by all map tasks=98745
+# 		Total vcore-milliseconds taken by all reduce tasks=15630
+# 		Total megabyte-milliseconds taken by all map tasks=101114880
+# 		Total megabyte-milliseconds taken by all reduce tasks=16005120
+# 	Map-Reduce Framework
+# 		Map input records=2321
+# 		Map output records=28
+# 		Map output bytes=663
+# 		Map output materialized bytes=552
+# 		Input split bytes=3563
+# 		Combine input records=28
+# 		Combine output records=15
+# 		Reduce input groups=13
+# 		Reduce shuffle bytes=552
+# 		Reduce input records=15
+# 		Reduce output records=13
+# 		Spilled Records=30
+# 		Shuffled Maps =29
+# 		Failed Shuffles=0
+# 		Merged Map outputs=29
+# 		GC time elapsed (ms)=4084
+# 		CPU time spent (ms)=7410
+# 		Physical memory (bytes) snapshot=8553238528
+# 		Virtual memory (bytes) snapshot=55850827776
+# 		Total committed heap usage (bytes)=6060769280
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=88314
+# 	File Output Format Counters 
+# 		Bytes Written=488
+# 26/12/08 11:55:35 INFO client.RMProxy: Connecting to ResourceManager at /0.0.0.0:8032
+# 26/12/08 11:55:35 INFO input.FileInputFormat: Total input files to process : 1
+# 26/12/08 11:55:35 INFO mapreduce.JobSubmitter: number of splits:1
+# 26/12/08 11:55:35 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_1796730893983_0002
+# 26/12/08 11:55:35 INFO impl.YarnClientImpl: Submitted application application_1796730893983_0002
+# 26/12/08 11:55:35 INFO mapreduce.Job: The url to track the job: http://n07-hadoop-single:8088/proxy/application_1796730893983_0002/
+# 26/12/08 11:55:35 INFO mapreduce.Job: Running job: job_1796730893983_0002
+# 26/12/08 11:55:44 INFO mapreduce.Job: Job job_1796730893983_0002 running in uber mode : false
+# 26/12/08 11:55:44 INFO mapreduce.Job:  map 0% reduce 0%
+# 26/12/08 11:55:49 INFO mapreduce.Job:  map 100% reduce 0%
+# 26/12/08 11:55:53 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:55:54 INFO mapreduce.Job: Job job_1796730893983_0002 completed successfully
+# 26/12/08 11:55:54 INFO mapreduce.Job: Counters: 49
+# 	File System Counters
+# 		FILE: Number of bytes read=330
+# 		FILE: Number of bytes written=397125
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=621
+# 		HDFS: Number of bytes written=220
+# 		HDFS: Number of read operations=7
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=2
+# 	Job Counters 
+# 		Launched map tasks=1
+# 		Launched reduce tasks=1
+# 		Data-local map tasks=1
+# 		Total time spent by all maps in occupied slots (ms)=1468
+# 		Total time spent by all reduces in occupied slots (ms)=1798
+# 		Total time spent by all map tasks (ms)=1468
+# 		Total time spent by all reduce tasks (ms)=1798
+# 		Total vcore-milliseconds taken by all map tasks=1468
+# 		Total vcore-milliseconds taken by all reduce tasks=1798
+# 		Total megabyte-milliseconds taken by all map tasks=1503232
+# 		Total megabyte-milliseconds taken by all reduce tasks=1841152
+# 	Map-Reduce Framework
+# 		Map input records=13
+# 		Map output records=13
+# 		Map output bytes=298
+# 		Map output materialized bytes=330
+# 		Input split bytes=133
+# 		Combine input records=0
+# 		Combine output records=0
+# 		Reduce input groups=5
+# 		Reduce shuffle bytes=330
+# 		Reduce input records=13
+# 		Reduce output records=13
+# 		Spilled Records=26
+# 		Shuffled Maps =1
+# 		Failed Shuffles=0
+# 		Merged Map outputs=1
+# 		GC time elapsed (ms)=111
+# 		CPU time spent (ms)=480
+# 		Physical memory (bytes) snapshot=483086336
+# 		Virtual memory (bytes) snapshot=3748900864
+# 		Total committed heap usage (bytes)=320339968
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=488
+# 	File Output Format Counters 
+# 		Bytes Written=220
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 6	dfs.audit.logger
+# 4	dfs.class
+# 3	dfs.logger
+# 3	dfs.server.namenode.
+# 2	dfs.audit.log.maxbackupindex
+# 2	dfs.period
+# 2	dfs.audit.log.maxfilesize
+# 1	dfs.log
+# 1	dfs.file
+# 1	dfs.servers
+# 1	dfsadmin
+# 1	dfsmetrics.log
+# 1	dfs.replication
+# N08: stopping HDFS and YARN of the single node (before cloning)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Stopping namenodes on [localhost]
+# localhost: stopping namenode
+# localhost: stopping datanode
+# Stopping secondary namenodes [0.0.0.0]
+# 0.0.0.0: stopping secondarynamenode
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# stopping yarn daemons
+# stopping resourcemanager
+# localhost: stopping nodemanager
+# localhost: nodemanager did not stop gracefully after 5 seconds: killing with kill -9
+# no proxyserver to stop
+# cloning N07-Hadoop-Single-1 (docker commit) and starting N08-Hadoop-Cluster-1 = NameNode (172.30.0.21)
+# sha256:532e11994a172753b857d78895240a99551554f0c615e03fc4e4eef64638f02a
+# 2dedc35ca98c00ef9aab48b779638e2657435794d1c6a9d7c7c441b9ed0bbedb
+# N08: core-site.xml and hdfs-site.xml for more nodes, as well as mapred-site.xml and yarn-site.xml
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# masters (NameNode) and slaves (DataNode1, DataNode2)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# NameNode
+# DataNode1
+# DataNode2
+# cloning the NameNode twice (docker commit + docker run): DataNode1, DataNode2
+# sha256:097c7cf8571b3a4bd10d7c0832e966c2e25c88b01a8ba9309b6e0446e68cbbbc
+# e0bfba749a9365990fdb10ee8238c847cc78a71b68b0e55a1f0887aa2c25e60b
+# 88b128823f51ba5ec6f56fcdc99b3de3345c1082b2ff2ddce63e7c47e6dfdefd
+# # 172.30.0.20:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# n07-hadoop-single,172.30.0.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8JeQLyUjNuIwbTLL2LQ8ETNccivYwC4hHHOdK1SNeW
+# # 172.30.0.21:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# NameNode,172.30.0.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8JeQLyUjNuIwbTLL2LQ8ETNccivYwC4hHHOdK1SNeW
+# # 172.30.0.22:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# DataNode1,172.30.0.22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8JeQLyUjNuIwbTLL2LQ8ETNccivYwC4hHHOdK1SNeW
+# # 172.30.0.23:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# DataNode2,172.30.0.23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8JeQLyUjNuIwbTLL2LQ8ETNccivYwC4hHHOdK1SNeW
+# the names of the nodes in /etc/hosts on all nodes
+# 127.0.0.1	localhost
+# ::1	localhost ip6-localhost ip6-loopback
+# fe00::	ip6-localnet
+# ff00::	ip6-mcastprefix
+# ff02::1	ip6-allnodes
+# ff02::2	ip6-allrouters
+# 172.30.0.21	NameNode
+# 172.30.0.21 NameNode
+# 172.30.0.22 DataNode1
+# 172.30.0.23 DataNode2
+# 127.0.0.1	localhost
+# ::1	localhost ip6-localhost ip6-loopback
+# fe00::	ip6-localnet
+# ff00::	ip6-mcastprefix
+# ff02::1	ip6-allnodes
+# ff02::2	ip6-allrouters
+# 172.30.0.22	DataNode1
+# 172.30.0.21 NameNode
+# 172.30.0.22 DataNode1
+# 172.30.0.23 DataNode2
+# 127.0.0.1	localhost
+# ::1	localhost ip6-localhost ip6-loopback
+# fe00::	ip6-localnet
+# ff00::	ip6-mcastprefix
+# ff02::1	ip6-allnodes
+# ff02::2	ip6-allrouters
+# 172.30.0.23	DataNode2
+# 172.30.0.21 NameNode
+# 172.30.0.22 DataNode1
+# 172.30.0.23 DataNode2
+# host keys of NameNode, DataNode1, DataNode2 into known_hosts on all nodes
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # NameNode:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode1:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# # DataNode2:22 SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.13
+# formatting HDFS of the cluster (before the start)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# bash: cannot set terminal process group (-1): Inappropriate ioctl for device
+# bash: no job control in this shell
+# 26/12/08 11:57:51 INFO namenode.NameNode: STARTUP_MSG: 
+# /************************************************************
+# STARTUP_MSG: Starting NameNode
+# STARTUP_MSG:   host = NameNode/172.30.0.21
+# STARTUP_MSG:   args = [-format]
+# STARTUP_MSG:   version = 2.9.2
+# STARTUP_MSG:   classpath = /home/student/hadoop-2.9.2/etc/hadoop:/home/student/hadoop-2.9.2/share/hadoop/common/lib/zookeeper-3.4.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-math3-3.1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/slf4j-api-1.7.25.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/nimbus-jose-jwt-4.41.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/apacheds-kerberos-codec-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hadoop-annotations-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/activation-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/httpcore-4.4.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-json-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-recipes-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/junit-4.11.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-digester-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-beanutils-core-1.8.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jets3t-0.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-xc-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/json-smart-1.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsp-api-2.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-jaxrs-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-sslengine-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-configuration-1.6.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/stax2-api-3.1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/httpclient-4.5.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/java-xmlbuilder-0.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jaxb-api-2.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-framework-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-beanutils-1.7.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-lang3-3.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-collections-3.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/commons-net-3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hadoop-auth-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/api-util-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/gson-2.2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jaxb-impl-2.2.3-1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/curator-client-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/apacheds-i18n-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/stax-api-1.0-2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/hamcrest-core-1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/api-asn1-api-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jettison-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jcip-annotations-1.0-1.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jsch-0.1.54.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/slf4j-log4j12-1.7.25.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/woodstox-core-5.0.3.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/mockito-all-1.8.5.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/common/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-nfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/common/hadoop-common-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xml-apis-1.3.04.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-core-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/netty-all-4.0.23.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xercesImpl-2.9.1.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-databind-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/okio-1.6.0.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/okhttp-2.7.5.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jackson-annotations-2.7.8.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/commons-daemon-1.0.13.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/hadoop-hdfs-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-native-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-nfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-rbf-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-client-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-rbf-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-native-client-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/hdfs/hadoop-hdfs-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/zookeeper-3.4.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-math3-3.1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/nimbus-jose-jwt-4.41.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/apacheds-kerberos-codec-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/activation-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/HikariCP-java7-2.4.12.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/httpcore-4.4.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-json-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-recipes-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-digester-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-beanutils-core-1.8.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-client-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jets3t-0.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/javax.inject-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-xc-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/geronimo-jcache_1.0_spec-1.0-alpha-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/json-smart-1.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsp-api-2.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-jaxrs-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/aopalliance-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-lang-2.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsr305-3.0.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-logging-1.1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-sslengine-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-configuration-1.6.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/stax2-api-3.1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/metrics-core-3.0.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/mssql-jdbc-6.2.1.jre7.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/httpclient-4.5.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/java-xmlbuilder-0.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jaxb-api-2.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-framework-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-codec-1.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-beanutils-1.7.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-cli-1.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-lang3-3.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-collections-3.2.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guice-servlet-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/commons-net-3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/servlet-api-2.5.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/api-util-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/gson-2.2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jaxb-impl-2.2.3-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/curator-client-2.7.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/apacheds-i18n-2.0.0-M15.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/stax-api-1.0-2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/ehcache-3.3.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/htrace-core4-4.1.0-incubating.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guava-11.0.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/json-io-2.5.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/xmlenc-0.52.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/api-asn1-api-1.0.0-M20.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jettison-1.1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jcip-annotations-1.0-1.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jsch-0.1.54.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/guice-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/fst-2.50.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/woodstox-core-5.0.3.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jersey-guice-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/java-util-1.9.0.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/lib/jetty-util-6.1.26.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-client-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-applicationhistoryservice-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-resourcemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-router-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-applications-unmanaged-am-launcher-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-common-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-registry-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-applications-distributedshell-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-timeline-pluginstorage-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-web-proxy-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-api-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-nodemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-tests-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/yarn/hadoop-yarn-server-sharedcachemanager-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/log4j-1.2.17.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/asm-3.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/hadoop-annotations-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/snappy-java-1.0.5.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/junit-4.11.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jackson-mapper-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/commons-io-2.4.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/javax.inject-1.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/protobuf-java-2.5.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/commons-compress-1.4.1.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/aopalliance-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/paranamer-2.3.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-server-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/leveldbjni-all-1.8.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/guice-servlet-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jackson-core-asl-1.9.13.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-core-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/hamcrest-core-1.3.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/guice-3.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/netty-3.6.2.Final.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/xz-1.0.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/avro-1.7.7.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/lib/jersey-guice-1.9.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-jobclient-2.9.2-tests.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-app-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-hs-plugins-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-shuffle-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-core-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-hs-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-examples-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-jobclient-2.9.2.jar:/home/student/hadoop-2.9.2/share/hadoop/mapreduce/hadoop-mapreduce-client-common-2.9.2.jar:/contrib/capacity-scheduler/*.jar
+# STARTUP_MSG:   build = https://git-wip-us.apache.org/repos/asf/hadoop.git -r 826afbeae31ca687bc2f8471dc841b66ed2c6704; compiled by 'ajisaka' on 2018-11-13T12:42Z
+# STARTUP_MSG:   java = 1.8.0_452
+# ************************************************************/
+# 26/12/08 11:57:51 INFO namenode.NameNode: registered UNIX signal handlers for [TERM, HUP, INT]
+# 26/12/08 11:57:51 INFO namenode.NameNode: createNameNode [-format]
+# Formatting using clusterid: CID-c28479a1-6fc1-49cb-8ad0-b5727cae5de6
+# 26/12/08 11:57:51 INFO namenode.FSEditLog: Edit logging is async:true
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: KeyProvider: null
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: fsLock is fair: true
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: Detailed lock hold time metrics enabled: false
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: fsOwner             = student (auth:SIMPLE)
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: supergroup          = supergroup
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: isPermissionEnabled = true
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: HA Enabled: false
+# 26/12/08 11:57:51 INFO common.Util: dfs.datanode.fileio.profiling.sampling.percentage set to 0. Disabling file IO profiling
+# 26/12/08 11:57:51 INFO blockmanagement.DatanodeManager: dfs.block.invalidate.limit: configured=1000, counted=60, effected=1000
+# 26/12/08 11:57:51 INFO blockmanagement.DatanodeManager: dfs.namenode.datanode.registration.ip-hostname-check=true
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: dfs.namenode.startup.delay.block.deletion.sec is set to 000:00:00:00.000
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: The block deletion will start around 2026 Dec 08 11:57:51
+# 26/12/08 11:57:51 INFO util.GSet: Computing capacity for map BlocksMap
+# 26/12/08 11:57:51 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:57:51 INFO util.GSet: 2.0% max memory 889 MB = 17.8 MB
+# 26/12/08 11:57:51 INFO util.GSet: capacity      = 2^21 = 2097152 entries
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: dfs.block.access.token.enable=false
+# 26/12/08 11:57:51 WARN conf.Configuration: No unit for dfs.heartbeat.interval(3) assuming SECONDS
+# 26/12/08 11:57:51 WARN conf.Configuration: No unit for dfs.namenode.safemode.extension(30000) assuming MILLISECONDS
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.threshold-pct = 0.9990000128746033
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.min.datanodes = 0
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManagerSafeMode: dfs.namenode.safemode.extension = 30000
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: defaultReplication         = 2
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: maxReplication             = 512
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: minReplication             = 1
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: maxReplicationStreams      = 2
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: replicationRecheckInterval = 3000
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: encryptDataTransfer        = false
+# 26/12/08 11:57:51 INFO blockmanagement.BlockManager: maxNumBlocksToLog          = 1000
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: Append Enabled: true
+# 26/12/08 11:57:51 INFO namenode.FSDirectory: GLOBAL serial map: bits=24 maxEntries=16777215
+# 26/12/08 11:57:51 INFO util.GSet: Computing capacity for map INodeMap
+# 26/12/08 11:57:51 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:57:51 INFO util.GSet: 1.0% max memory 889 MB = 8.9 MB
+# 26/12/08 11:57:51 INFO util.GSet: capacity      = 2^20 = 1048576 entries
+# 26/12/08 11:57:51 INFO namenode.FSDirectory: ACLs enabled? false
+# 26/12/08 11:57:51 INFO namenode.FSDirectory: XAttrs enabled? true
+# 26/12/08 11:57:51 INFO namenode.NameNode: Caching file names occurring more than 10 times
+# 26/12/08 11:57:51 INFO snapshot.SnapshotManager: Loaded config captureOpenFiles: falseskipCaptureAccessTimeOnlyChange: false
+# 26/12/08 11:57:51 INFO util.GSet: Computing capacity for map cachedBlocks
+# 26/12/08 11:57:51 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:57:51 INFO util.GSet: 0.25% max memory 889 MB = 2.2 MB
+# 26/12/08 11:57:51 INFO util.GSet: capacity      = 2^18 = 262144 entries
+# 26/12/08 11:57:51 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.window.num.buckets = 10
+# 26/12/08 11:57:51 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.num.users = 10
+# 26/12/08 11:57:51 INFO metrics.TopMetrics: NNTop conf: dfs.namenode.top.windows.minutes = 1,5,25
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: Retry cache on namenode is enabled
+# 26/12/08 11:57:51 INFO namenode.FSNamesystem: Retry cache will use 0.03 of total heap and retry cache entry expiry time is 600000 millis
+# 26/12/08 11:57:51 INFO util.GSet: Computing capacity for map NameNodeRetryCache
+# 26/12/08 11:57:51 INFO util.GSet: VM type       = 64-bit
+# 26/12/08 11:57:51 INFO util.GSet: 0.029999999329447746% max memory 889 MB = 273.1 KB
+# 26/12/08 11:57:51 INFO util.GSet: capacity      = 2^15 = 32768 entries
+# 26/12/08 11:57:51 INFO namenode.FSImage: Allocated new BlockPoolId: BP-61731353-172.30.0.21-1796731071756
+# 26/12/08 11:57:51 INFO common.Storage: Storage directory /home/student/hdfs/namenode has been successfully formatted.
+# 26/12/08 11:57:51 INFO namenode.FSImageFormatProtobuf: Saving image file /home/student/hdfs/namenode/current/fsimage.ckpt_0000000000000000000 using no compression
+# 26/12/08 11:57:51 INFO namenode.FSImageFormatProtobuf: Image file /home/student/hdfs/namenode/current/fsimage.ckpt_0000000000000000000 of size 326 bytes saved in 0 seconds .
+# 26/12/08 11:57:51 INFO namenode.NNStorageRetentionManager: Going to retain 1 images with txid >= 0
+# 26/12/08 11:57:51 INFO namenode.NameNode: SHUTDOWN_MSG: 
+# /************************************************************
+# SHUTDOWN_MSG: Shutting down NameNode at NameNode/172.30.0.21
+# ************************************************************/
+# starting HDFS and YARN on more nodes
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Starting namenodes on [NameNode]
+# NameNode: Warning: Permanently added the ECDSA host key for IP address '172.30.0.21' to the list of known hosts.
+# NameNode: starting namenode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-namenode-NameNode.out
+# DataNode1: Warning: Permanently added the ECDSA host key for IP address '172.30.0.22' to the list of known hosts.
+# DataNode1: starting datanode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-datanode-DataNode1.out
+# DataNode2: Warning: Permanently added the ECDSA host key for IP address '172.30.0.23' to the list of known hosts.
+# DataNode2: starting datanode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-datanode-DataNode2.out
+# Starting secondary namenodes [0.0.0.0]
+# 0.0.0.0: starting secondarynamenode, logging to /home/student/hadoop-2.9.2/logs/hadoop-student-secondarynamenode-NameNode.out
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# starting yarn daemons
+# starting resourcemanager, logging to /home/student/hadoop-2.9.2/logs/yarn-student-resourcemanager-NameNode.out
+# DataNode1: starting nodemanager, logging to /home/student/hadoop-2.9.2/logs/yarn-student-nodemanager-DataNode1.out
+# DataNode2: starting nodemanager, logging to /home/student/hadoop-2.9.2/logs/yarn-student-nodemanager-DataNode2.out
+# N08 check: waiting until the NameNode answers, then the report of the DataNodes (hdfs dfsadmin)
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Safe mode is OFF
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# Configured Capacity: 102963609600 (95.89 GB)
+# Present Capacity: 26331668480 (24.52 GB)
+# DFS Remaining: 26331619328 (24.52 GB)
+# DFS Used: 49152 (48 KB)
+# DFS Used%: 0.00%
+# Under replicated blocks: 0
+# Blocks with corrupt replicas: 0
+# Missing blocks: 0
+# Missing blocks (with replication factor 1): 0
+# Pending deletion blocks: 0
+# 
+# -------------------------------------------------
+# Live datanodes (2):
+# 
+# Name: 172.30.0.22:50010 (DataNode1)
+# Hostname: DataNode1
+# Decommission Status : Normal
+# Configured Capacity: 51481804800 (47.95 GB)
+# DFS Used: 24576 (24 KB)
+# Non DFS Used: 36119871488 (33.64 GB)
+# DFS Remaining: 13165809664 (12.26 GB)
+# DFS Used%: 0.00%
+# DFS Remaining%: 25.57%
+# Configured Cache Capacity: 0 (0 B)
+# Cache Used: 0 (0 B)
+# Cache Remaining: 0 (0 B)
+# Cache Used%: 100.00%
+# Cache Remaining%: 0.00%
+# Xceivers: 1
+# Last contact: Tue Dec 08 11:58:12 UTC 2026
+# Last Block Report: Tue Dec 08 11:57:59 UTC 2026
+# 
+# 
+# Name: 172.30.0.23:50010 (DataNode2)
+# Hostname: DataNode2
+# Decommission Status : Normal
+# Configured Capacity: 51481804800 (47.95 GB)
+# DFS Used: 24576 (24 KB)
+# Non DFS Used: 36119871488 (33.64 GB)
+# DFS Remaining: 13165809664 (12.26 GB)
+# DFS Used%: 0.00%
+# DFS Remaining%: 25.57%
+# Configured Cache Capacity: 0 (0 B)
+# Cache Used: 0 (0 B)
+# Cache Remaining: 0 (0 B)
+# Cache Used%: 100.00%
+# Cache Remaining%: 0.00%
+# Xceivers: 1
+# Last contact: Tue Dec 08 11:58:12 UTC 2026
+# Last Block Report: Tue Dec 08 11:57:59 UTC 2026
+# 
+# 
+# directories for MapReduce in HDFS
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# copying the input files into HDFS
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# running the MapReduce example (grep) on YARN on the cluster
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 26/12/08 11:58:22 INFO client.RMProxy: Connecting to ResourceManager at NameNode/172.30.0.21:8032
+# 26/12/08 11:58:23 INFO input.FileInputFormat: Total input files to process : 31
+# 26/12/08 11:58:23 INFO mapreduce.JobSubmitter: number of splits:31
+# 26/12/08 11:58:23 INFO Configuration.deprecation: yarn.resourcemanager.system-metrics-publisher.enabled is deprecated. Instead, use yarn.system-metrics-publisher.enabled
+# 26/12/08 11:58:23 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_1796731088491_0001
+# 26/12/08 11:58:24 INFO impl.YarnClientImpl: Submitted application application_1796731088491_0001
+# 26/12/08 11:58:24 INFO mapreduce.Job: The url to track the job: http://NameNode:8088/proxy/application_1796731088491_0001/
+# 26/12/08 11:58:24 INFO mapreduce.Job: Running job: job_1796731088491_0001
+# 26/12/08 11:58:29 INFO mapreduce.Job: Job job_1796731088491_0001 running in uber mode : false
+# 26/12/08 11:58:29 INFO mapreduce.Job:  map 0% reduce 0%
+# 26/12/08 11:58:39 INFO mapreduce.Job:  map 10% reduce 0%
+# 26/12/08 11:58:40 INFO mapreduce.Job:  map 19% reduce 0%
+# 26/12/08 11:58:44 INFO mapreduce.Job:  map 23% reduce 0%
+# 26/12/08 11:58:46 INFO mapreduce.Job:  map 35% reduce 0%
+# 26/12/08 11:58:47 INFO mapreduce.Job:  map 45% reduce 0%
+# 26/12/08 11:58:51 INFO mapreduce.Job:  map 48% reduce 0%
+# 26/12/08 11:58:52 INFO mapreduce.Job:  map 61% reduce 0%
+# 26/12/08 11:58:53 INFO mapreduce.Job:  map 65% reduce 0%
+# 26/12/08 11:58:56 INFO mapreduce.Job:  map 77% reduce 0%
+# 26/12/08 11:58:57 INFO mapreduce.Job:  map 84% reduce 0%
+# 26/12/08 11:58:58 INFO mapreduce.Job:  map 97% reduce 0%
+# 26/12/08 11:58:59 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:59:00 INFO mapreduce.Job: Job job_1796731088491_0001 completed successfully
+# 26/12/08 11:59:00 INFO mapreduce.Job: Counters: 50
+# 	File System Counters
+# 		FILE: Number of bytes read=511
+# 		FILE: Number of bytes written=6374288
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=93636
+# 		HDFS: Number of bytes written=639
+# 		HDFS: Number of read operations=96
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=2
+# 	Job Counters 
+# 		Killed map tasks=1
+# 		Launched map tasks=31
+# 		Launched reduce tasks=1
+# 		Data-local map tasks=31
+# 		Total time spent by all maps in occupied slots (ms)=308688
+# 		Total time spent by all reduces in occupied slots (ms)=12461
+# 		Total time spent by all map tasks (ms)=308688
+# 		Total time spent by all reduce tasks (ms)=12461
+# 		Total vcore-milliseconds taken by all map tasks=308688
+# 		Total vcore-milliseconds taken by all reduce tasks=12461
+# 		Total megabyte-milliseconds taken by all map tasks=316096512
+# 		Total megabyte-milliseconds taken by all reduce tasks=12760064
+# 	Map-Reduce Framework
+# 		Map input records=2396
+# 		Map output records=32
+# 		Map output bytes=782
+# 		Map output materialized bytes=691
+# 		Input split bytes=3766
+# 		Combine input records=32
+# 		Combine output records=19
+# 		Reduce input groups=17
+# 		Reduce shuffle bytes=691
+# 		Reduce input records=19
+# 		Reduce output records=17
+# 		Spilled Records=38
+# 		Shuffled Maps =31
+# 		Failed Shuffles=0
+# 		Merged Map outputs=31
+# 		GC time elapsed (ms)=11835
+# 		CPU time spent (ms)=9040
+# 		Physical memory (bytes) snapshot=9809743872
+# 		Virtual memory (bytes) snapshot=117244256256
+# 		Total committed heap usage (bytes)=9121562624
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=89870
+# 	File Output Format Counters 
+# 		Bytes Written=639
+# 26/12/08 11:59:00 INFO client.RMProxy: Connecting to ResourceManager at NameNode/172.30.0.21:8032
+# 26/12/08 11:59:01 INFO input.FileInputFormat: Total input files to process : 1
+# 26/12/08 11:59:01 INFO mapreduce.JobSubmitter: number of splits:1
+# 26/12/08 11:59:01 INFO mapreduce.JobSubmitter: Submitting tokens for job: job_1796731088491_0002
+# 26/12/08 11:59:01 INFO impl.YarnClientImpl: Submitted application application_1796731088491_0002
+# 26/12/08 11:59:01 INFO mapreduce.Job: The url to track the job: http://NameNode:8088/proxy/application_1796731088491_0002/
+# 26/12/08 11:59:01 INFO mapreduce.Job: Running job: job_1796731088491_0002
+# 26/12/08 11:59:10 INFO mapreduce.Job: Job job_1796731088491_0002 running in uber mode : false
+# 26/12/08 11:59:10 INFO mapreduce.Job:  map 0% reduce 0%
+# 26/12/08 11:59:14 INFO mapreduce.Job:  map 100% reduce 0%
+# 26/12/08 11:59:19 INFO mapreduce.Job:  map 100% reduce 100%
+# 26/12/08 11:59:19 INFO mapreduce.Job: Job job_1796731088491_0002 completed successfully
+# 26/12/08 11:59:19 INFO mapreduce.Job: Counters: 49
+# 	File System Counters
+# 		FILE: Number of bytes read=457
+# 		FILE: Number of bytes written=397985
+# 		FILE: Number of read operations=0
+# 		FILE: Number of large read operations=0
+# 		FILE: Number of write operations=0
+# 		HDFS: Number of bytes read=770
+# 		HDFS: Number of bytes written=315
+# 		HDFS: Number of read operations=7
+# 		HDFS: Number of large read operations=0
+# 		HDFS: Number of write operations=2
+# 	Job Counters 
+# 		Launched map tasks=1
+# 		Launched reduce tasks=1
+# 		Data-local map tasks=1
+# 		Total time spent by all maps in occupied slots (ms)=1551
+# 		Total time spent by all reduces in occupied slots (ms)=2599
+# 		Total time spent by all map tasks (ms)=1551
+# 		Total time spent by all reduce tasks (ms)=2599
+# 		Total vcore-milliseconds taken by all map tasks=1551
+# 		Total vcore-milliseconds taken by all reduce tasks=2599
+# 		Total megabyte-milliseconds taken by all map tasks=1588224
+# 		Total megabyte-milliseconds taken by all reduce tasks=2661376
+# 	Map-Reduce Framework
+# 		Map input records=17
+# 		Map output records=17
+# 		Map output bytes=417
+# 		Map output materialized bytes=457
+# 		Input split bytes=131
+# 		Combine input records=0
+# 		Combine output records=0
+# 		Reduce input groups=5
+# 		Reduce shuffle bytes=457
+# 		Reduce input records=17
+# 		Reduce output records=17
+# 		Spilled Records=34
+# 		Shuffled Maps =1
+# 		Failed Shuffles=0
+# 		Merged Map outputs=1
+# 		GC time elapsed (ms)=68
+# 		CPU time spent (ms)=530
+# 		Physical memory (bytes) snapshot=541302784
+# 		Virtual memory (bytes) snapshot=7362957312
+# 		Total committed heap usage (bytes)=467140608
+# 	Shuffle Errors
+# 		BAD_ID=0
+# 		CONNECTION=0
+# 		IO_ERROR=0
+# 		WRONG_LENGTH=0
+# 		WRONG_MAP=0
+# 		WRONG_REDUCE=0
+# 	File Input Format Counters 
+# 		Bytes Read=639
+# 	File Output Format Counters 
+# 		Bytes Written=315
+# ** WARNING: connection is not using a post-quantum key exchange algorithm.
+# ** This session may be vulnerable to "store now, decrypt later" attacks.
+# ** The server may need to be upgraded. See https://openssh.com/pq.html
+# 6	dfs.audit.logger
+# 4	dfs.class
+# 3	dfs.logger
+# 3	dfs.server.namenode.
+# 2	dfs.audit.log.maxbackupindex
+# 2	dfs.period
+# 2	dfs.audit.log.maxfilesize
+# 1	dfs.namenode.checkpoint.dir
+# 1	dfs.replication
+# 1	dfs.log
+# 1	dfs.file
+# 1	dfs.datanode.data.dir
+# 1	dfs.servers
+# 1	dfs.block.size
+# 1	dfsadmin
+# 1	dfsmetrics.log
+# 1	dfs.namenode.name.dir
+# web pages of the cluster: http://172.30.0.21:8088/cluster (YARN) and http://172.30.0.21:50070 (HDFS)
+# CONTAINER ID   IMAGE                COMMAND                  CREATED              STATUS              PORTS                         NAMES
+# 88b128823f51   n08-hadoop-cluster   "/bin/sh -c 'ssh-key…"   About a minute ago   Up About a minute   22/tcp, 8088/tcp, 50070/tcp   N08-Hadoop-Cluster-3
+# e0bfba749a93   n08-hadoop-cluster   "/bin/sh -c 'ssh-key…"   About a minute ago   Up About a minute   22/tcp, 8088/tcp, 50070/tcp   N08-Hadoop-Cluster-2
+# 2dedc35ca98c   n07-hadoop-single    "/bin/sh -c 'ssh-key…"   About a minute ago   Up About a minute   22/tcp, 8088/tcp, 50070/tcp   N08-Hadoop-Cluster-1
+# 45e6ed99261f   ubuntu-ssh-hadoop    "/bin/sh -c 'ssh-key…"   20 minutes ago       Up 20 minutes       22/tcp, 8088/tcp, 50070/tcp   N07-Hadoop-Single-1
+# The containers stay running for the web pages and they are removed at the next run of this script.
+# Done.
+# Run time: 1255.863 s
